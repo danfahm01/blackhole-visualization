@@ -1,0 +1,12 @@
+# 300 frame PNG (635 MB); bisa dirender ulang dengan rendering/render_animation.py
+output/frames/
+# salinan ganda dari deploy/
+output/deploy/
+
+__pycache__/
+*.pyc
+*.blend1
+*.oso
+
+# menyimpan path folder pribadi; buat ulang dengan blender/build_scene.py
+*.blend

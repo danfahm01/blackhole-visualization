@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Black hole interaktif</title>
+<meta name="description" content="Simulasi black hole Schwarzschild interaktif dalam bahasa Indonesia. Seret untuk memutar kamera, gulir untuk zoom, dan atur disk akresi, waktu, serta efek Doppler. Tampilan gelap dengan disk oranye, photon ring, dan gravitational lensing yang dihitung langsung di GPU. Interactive black hole simulator, gravitational lensing, WebGL.">
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: dark; --ink: #ece7df; --dim: #a39b90; --line: #ffffff1f; --hot: #f0a04b; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #000; color: var(--ink); overflow: hidden;
+  font: 14px/1.45 "Segoe UI", system-ui, sans-serif; }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; outline: none; }
+canvas.drag { cursor: grabbing; }
+canvas:focus-visible { box-shadow: inset 0 0 0 2px var(--hot); }
+#panel { position: fixed; top: 16px; right: 16px; width: 288px; max-height: calc(100% - 32px); overflow: auto;
+  background: #0d0b0aeb; border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+#panel[hidden] { display: none; }
+h1 { font-size: 15px; font-weight: 600; margin: 0; }
+h2 { font-size: 13px; font-weight: 600; margin: 18px 0 8px; }
+.head { display: flex; justify-content: space-between; align-items: center; }
+label.s { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; margin: 9px 0; }
+label.s output { color: var(--dim); font-variant-numeric: tabular-nums; }
+label.s input { grid-column: 1 / -1; width: 100%; margin: 3px 0 0; accent-color: var(--hot); }
+label.c { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+label.c input { accent-color: var(--hot); }
+button, select { font: inherit; color: var(--ink); background: #1d1916; border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 10px; cursor: pointer; }
+button:hover, select:hover { background: #2a2420; }
+:is(button, select, input):focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; }
+.row button { flex: 1; white-space: nowrap; }
+select { width: 100%; }
+#open { position: fixed; top: 16px; right: 16px; }
+#hud { position: fixed; left: 16px; bottom: 16px; pointer-events: none; font-variant-numeric: tabular-nums;
+  text-shadow: 0 0 4px #000, 0 0 4px #000; max-width: min(520px, calc(100% - 32px)); }
+#hud p { margin: 2px 0; } #hud .d { color: var(--dim); }
+#err { position: fixed; inset: 0; display: grid; place-items: center; padding: 32px; text-align: center; background: #000; white-space: pre-wrap; }
+#err[hidden] { display: none; }
+#test { color: var(--dim); margin: 8px 0 0; white-space: pre-line; }
+@media (max-width: 640px) { #panel { left: 16px; width: auto; max-height: 55%; } }
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0" aria-label="Simulasi black hole. Seret untuk memutar, gulir untuk mendekat, tombol panah untuk memutar."></canvas>
+<div id="hud"><p id="probe"></p><p id="cam"></p>
+<p class="d">Seret: putar. Gulir: zoom. Shift atau klik kanan + seret: geser. Spasi: jeda.</p></div>
+<button id="open" hidden>Panel</button>
+<aside id="panel" aria-label="Kontrol">
+  <div class="head"><h1>Black hole Schwarzschild</h1><button id="close">Tutup</button></div>
+  <h2>Kamera</h2>
+  <div class="row" id="views"></div>
+  <div id="g-cam"></div>
+  <label class="c"><input type="checkbox" id="spin"> Putar otomatis</label>
+  <h2>Waktu</h2>
+  <div class="row"><button id="play">Jeda</button><button id="reset">Atur ulang semua</button></div>
+  <div id="g-time"></div>
+  <h2>Disk akresi</h2>
+  <div id="g-disk"></div>
+  <h2>Efek relativistik</h2>
+  <label class="c"><input type="checkbox" id="doppler" checked> Doppler beaming</label>
+  <label class="c"><input type="checkbox" id="redshift" checked> Gravitational redshift</label>
+  <label class="c"><input type="checkbox" id="higher" checked> Citra kedua dan photon ring</label>
+  <label for="view" style="display:block;margin:10px 0 4px">Tampilan</label>
+  <select id="view"><option value="0">Realistis</option><option value="1">Peta pergeseran frekuensi g</option><option value="2">Urutan citra disk</option></select>
+  <p id="legend" style="color:var(--dim);margin:6px 0 0"></p>
+  <h2>Langit dan kualitas</h2>
+  <div id="g-sky"></div>
+  <label for="quality" style="display:block;margin:10px 0 4px">Resolusi</label>
+  <select id="quality"><option value="0">Otomatis</option><option value="1">Penuh</option><option value="0.7">70%</option><option value="0.5">50%</option></select>
+  <h2>Uji solver</h2>
+  <button id="run-test">Bandingkan GPU dengan solver acuan</button>
+  <p id="test"></p>
+</aside>
+<div id="err" hidden></div>
+<script type="module">
+const { traceRay, validate } = (() => {
+// Double-precision reference tracer (much finer RK4 steps than the shader).
+// Used for the cursor read-out and for checking the GPU.
+const BC = 3 * Math.sqrt(3);
+function rk4(u, w, h) {
+  const f = (x) => x * (3 * x - 1);
+  const w2 = w + h / 2 * f(u), u2 = u + h / 2 * w, w3 = w + h / 2 * f(u2), u3 = u + h / 2 * w2;
+  const w4 = w + h * f(u3), u4 = u + h * w3;
+  return [u + h / 6 * (w + 2 * w2 + 2 * w3 + w4), w + h / 6 * (f(u) + 2 * f(u2) + 2 * f(u3) + f(u4))];
+}
+function traceRay(cam, d, maxPhi = 0.04, maxU = 0.006) {
+  const r0 = Math.hypot(...cam), er = cam.map((v) => v / r0), c = d[0] * er[0] + d[1] * er[1] + d[2] * er[2];
+  const t = d.map((v, i) => v - c * er[i]), s = Math.max(Math.hypot(...t), 1e-12), e2 = t.map((v) => v / s);
+  const lapse = Math.sqrt(1 - 2 / r0), b = r0 * s / lapse, lz = -b * (er[0] * e2[1] - er[1] * e2[0]);
+  let u = 1 / r0, w = -c / s * u * lapse, phi = 0, next = Math.atan2(-er[2], e2[2]);
+  while (next <= 1e-6) next += Math.PI;
+  const hits = [];
+  let status = 2;
+  for (let i = 0; i < 20000; i++) {
+    let h = Math.min(maxPhi, maxU / (Math.abs(w) + 1e-9));
+    const land = phi + h >= next;
+    if (land) h = next - phi;
+    const [a, q] = rk4(u, w, h);
+    if (a <= 0) {
+      let x = Math.min(Math.max(-u / Math.min(w, -1e-15), 0), h);
+      for (let k = 0; k < 5; k++) { const [m, n] = rk4(u, w, x); x = Math.min(Math.max(x - m / Math.min(n, -1e-15), 0), h); }
+      phi += x; status = 1; break;
+    }
+    if (a >= .5) { status = 0; break; }
+    u = a; w = q; phi += h;
+    if (land) {
+      next += Math.PI;
+      const r = 1 / u;
+      hits.push({ r, order: hits.length + 1, g: r > 3 ? Math.sqrt(1 - 3 / r) / (1 - lz / r ** 1.5) / lapse : 0 });
+    }
+  }
+  // Total bending: exit angle minus that of a straight line in flat space.
+  return { status, phi, b, hits, deflection: status === 1 ? phi - Math.acos(Math.min(1, Math.max(-1, c))) : NaN };
+}
+function validate(dir, res, cam, rin, rout) {
+  let wrong = 0, rays = 0, maxCap = 0, minEsc = Infinity;
+  const A = [], R = [], G = [];
+  for (let p = 0; p < dir.length / 4; p += 3) {
+    const d = [dir[p * 4], dir[p * 4 + 1], dir[p * 4 + 2]], l = Math.hypot(...d);
+    const x = traceRay(cam, d.map((v) => v / l)), st = res[p * 4 + 1];
+    rays++;
+    if (st === 0) maxCap = Math.max(maxCap, x.b);
+    if (st === 1 && x.b > 4.5) minEsc = Math.min(minEsc, x.b);
+    if (Math.abs(x.b - BC) > 1e-3 && st !== x.status) wrong++;
+    if (st === 1 && x.status === 1 && Math.abs(x.b - BC) > .02) A.push(Math.abs(res[p * 4] - x.phi));
+    const h = x.hits[0];
+    if (h && h.r > rin + .01 && h.r < rout - .1) { R.push(Math.abs(res[p * 4 + 2] / h.r - 1)); G.push(Math.abs(res[p * 4 + 3] / h.g - 1)); }
+  }
+  const q = (a) => a.length ? a.sort((m, n) => m - n)[Math.floor(.999 * (a.length - 1))] : 0;
+  const o = { rays, wrong, angle: q(A), radius: q(R), g: q(G), bc: maxCap && minEsc < 6 ? (maxCap + minEsc) / 2 : 0 };
+  o.ok = !wrong && o.angle < 1e-3 && o.radius < 1e-3 && o.g < 1e-3;
+  return o;
+}
+
+return { traceRay, validate };
+})();
+// Interactive viewer: camera, controls, progressive accumulation, tone mapping.
+
+const $ = (id) => document.getElementById(id);
+const fail = (m) => { $("err").textContent = m; $("err").hidden = false; throw new Error(m); };
+const cfg = {"black_hole": {"mass_solar": 100000000.0, "spin": 0.0, "blender_units_per_m": 1.0}, "disk": {"r_inner": 6.0, "r_outer": 40.0, "peak_temperature_physical_K": 100000.0, "display_peak_temperature_K": 5400.0, "display_temperature_exponent": 1.75, "display_intensity_exponent": 0.8, "emission_gain": 1.45, "optical_depth": 0.9, "scale_height": 0.1, "turbulence_strength": 1.0, "hotspot_strength": 0.6, "seed": 7}, "time": {"time_scale_m_per_second": 11.0, "eddy_lifetime_m": 150.0, "pre_shear_m": 55.0}, "effects": {"doppler": 1.0, "gravitational_redshift": 1.0, "star_intensity": 1.0, "nebula_intensity": 1.0}, "solver": {"max_dphi": 0.1, "max_du": 0.02, "max_steps": 400, "max_disk_crossings": 4}, "animation": {"fps": 30, "duration_seconds": 10.0, "camera_keys": [{"time": 0.0, "distance": 135.0, "elevation_deg": 13.0, "azimuth_deg": -34.0, "roll_deg": 0.0, "lens_mm": 70.0}, {"time": 2.0, "distance": 128.0, "elevation_deg": 12.2, "azimuth_deg": -29.0, "roll_deg": 0.0, "lens_mm": 70.0}, {"time": 5.0, "distance": 102.0, "elevation_deg": 8.5, "azimuth_deg": -13.0, "roll_deg": 2.0, "lens_mm": 70.0}, {"time": 8.0, "distance": 77.0, "elevation_deg": 4.2, "azimuth_deg": 2.0, "roll_deg": 4.0, "lens_mm": 70.0}, {"time": 10.0, "distance": 74.0, "elevation_deg": 3.8, "azimuth_deg": 4.0, "roll_deg": 4.5, "lens_mm": 70.0}]}, "render": {"width": 1920, "height": 1080, "final_samples": 96, "preview_samples": 24, "exposure": 0.0, "look": "AgX - Medium High Contrast", "glare_strength": 0.1, "glare_threshold": 1.0, "glare_size": 0.45}};
+const fragSrc = "#version 300 es\n/* WebGL2 port of blender/geodesic_lensing.osl.  Same physics and stepping:\n * u'' + u = 3u^2 (u = 1/r, G=c=M=1), adaptive RK4, light collected at every\n * equatorial crossing.  Colours: Planck table from physics/accretion_disk.py. */\nprecision highp float;\nprecision highp int;\nout vec4 frag;\n\nuniform vec2 uRes, uJitter, uPan;\nuniform vec3 uCam;            /* camera position in units of m */\nuniform mat3 uBasis;          /* right, up, forward */\nuniform float uTanHalf, uTime, uSample;\nuniform float uRin, uRout, uTau, uHeight, uTurb, uKnots, uLife, uPre, uSeed;\nuniform float uKelvin, uTexp, uIexp, uGain, uDoppler, uRedshift, uStars, uNebula;\nuniform float uMaxDPhi, uMaxDU;\nuniform sampler2D uSky;\nuniform int uMaxCross, uView; /* 0 image, 1 g map, 2 image order, 10 + 11 diagnostics, 20 bakes the nebula */\n\nconst float PI = 3.14159265358979, TAU = 6.28318530717959;\nconst int N = 24;\nconst vec3 LUT[N] = vec3[N](\n  vec3(1.000000, 0.029241, 0.000000),\n  vec3(1.000000, 0.057187, 0.000000),\n  vec3(1.000000, 0.090815, 0.000000),\n  vec3(1.000000, 0.130125, 0.000000),\n  vec3(1.000000, 0.175097, 0.000000),\n  vec3(1.000000, 0.225635, 0.000000),\n  vec3(1.000000, 0.281534, 0.013341),\n  vec3(1.000000, 0.342450, 0.043349),\n  vec3(1.000000, 0.407868, 0.086916),\n  vec3(1.000000, 0.477094, 0.146655),\n  vec3(1.000000, 0.549241, 0.224735),\n  vec3(1.000000, 0.623237, 0.322579),\n  vec3(1.000000, 0.697854, 0.440584),\n  vec3(1.000000, 0.771760, 0.577904),\n  vec3(1.000000, 0.843610, 0.732376),\n  vec3(1.000000, 0.912151, 0.900621),\n  vec3(0.927348, 0.905401, 1.000000),\n  vec3(0.793155, 0.821233, 1.000000),\n  vec3(0.692886, 0.754492, 1.000000),\n  vec3(0.616726, 0.701058, 1.000000),\n  vec3(0.558023, 0.657925, 1.000000),\n  vec3(0.512173, 0.622852, 1.000000),\n  vec3(0.475930, 0.594146, 1.000000),\n  vec3(0.446962, 0.570504, 1.000000));\n\nvec3 planck(float T) {\n  float x = clamp(log(max(T, 1.) / 1000.) / log(16.), 0., 1.) * float(N - 1);\n  int i = min(int(x), N - 2);\n  return mix(LUT[i], LUT[i + 1], x - float(i)) * smoothstep(300., 1000., T);\n}\n\n/* PCG-style integer hash: deterministic on every GPU. */\nuvec3 hash3(uvec3 v) {\n  v = v * 1664525u + 1013904223u;\n  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;\n  v ^= v >> 16u;\n  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;\n  return v;\n}\nvec3 cell(vec3 p) { return vec3(hash3(uvec3(ivec3(floor(p)) + 40000)) >> 8u) / 16777216.; }\n\n/* Gradient noise with a light one-word hash; it dominates the frame cost. */\nfloat grad(uint h, vec3 f) {\n  h ^= h >> 15u; h *= 0x2c1b3c6du; h ^= h >> 12u; h *= 0x297a2d39u; h >>= 28u;\n  float u = h < 8u ? f.x : f.y, v = h < 4u ? f.y : (h == 12u || h == 14u ? f.x : f.z);\n  return ((h & 1u) == 0u ? u : -u) + ((h & 2u) == 0u ? v : -v);\n}\nfloat snoise(vec3 p) {\n  vec3 fl = floor(p), f = p - fl, s = f * f * f * (f * (f * 6. - 15.) + 10.);\n  const uvec3 K = uvec3(0x8da6b343u, 0xd8163841u, 0xcb1ab31fu);\n  uvec3 a = uvec3(ivec3(fl)) * K, b = a + K;\n  uint aa = a.x + a.y, ba = b.x + a.y, ab = a.x + b.y, bb = b.x + b.y;\n  return .982 * mix(\n    mix(mix(grad(aa + a.z, f), grad(ba + a.z, f - vec3(1, 0, 0)), s.x),\n        mix(grad(ab + a.z, f - vec3(0, 1, 0)), grad(bb + a.z, f - vec3(1, 1, 0)), s.x), s.y),\n    mix(mix(grad(aa + b.z, f - vec3(0, 0, 1)), grad(ba + b.z, f - vec3(1, 0, 1)), s.x),\n        mix(grad(ab + b.z, f - vec3(0, 1, 1)), grad(bb + b.z, f - vec3(1)), s.x), s.y), s.z);\n}\nfloat fbm(vec3 q, int oct) {\n  float a = .5, s = 0.;\n  for (int i = 0; i < oct; i++) {\n    s += a * snoise(q);\n    q = q * 2.07 + vec3(17.3, 5.1, 9.7);\n    a *= .52;\n  }\n  return s;\n}\n\n/* Every fluid element follows theta = theta0 + Omega(r) t. */\nvec2 eddies(float r, float phi, float age, float seed) {\n  float q = phi - age / (r * sqrt(r)), c = cos(q), s = sin(q), lr = 9. * log(r);\n  vec3 sd = seed * vec3(31.7, 17.9, 7.3);\n  float broad = fbm(vec3(1.5 * c, 1.5 * s, .45 * lr) + sd, 2);\n  float mid = fbm(vec3(3.6 * c, 3.6 * s, 1.5 * lr) + sd * 1.7, 3);\n  float fine = fbm(vec3(5. * c, 5. * s, 6.5 * lr) + sd * 2.3, 2);\n  return vec2(1.25 * broad + 1.15 * mid + fine, broad + .6 * mid);\n}\nvec2 turbulence(float r, float phi) {\n  float x0 = uTime / uLife + .25, x1 = x0 + .5;\n  vec2 f = fract(vec2(x0, x1)), w = sin(PI * f);\n  w *= w;\n  /* Seeds repeat after 64 generations so they stay in hash range. */\n  vec2 g = mod(floor(vec2(x0, x1)), 64.);\n  return (w.x * eddies(r, phi, uPre + f.x * uLife, uSeed + g.x * 2.)\n        + w.y * eddies(r, phi, uPre + f.y * uLife, uSeed + g.y * 2. + 1.)) / length(w);\n}\nfloat knots(float r, float phi) {\n  float ring = floor(log(r) / .045), sum = 0.;\n  for (int k = -1; k <= 1; k++) {\n    float i = ring + float(k), rc = exp((i + .5) * .045), n = 18.;\n    float q = fract((phi - uTime / (rc * sqrt(rc))) / TAU + cell(vec3(i, uSeed, 5)).x) * n;\n    float j = floor(q), pick = cell(vec3(i, j, uSeed + 3.)).x;\n    if (pick > .72) {\n      float x = (q - j - .5) / .16, y = (r - rc) / (.45 * .045 * r);\n      sum += exp(-x * x - y * y) * (pick - .72) / .28;\n    }\n  }\n  return sum;\n}\n\nvec3 starLayer(vec3 d, float cells, float keep, float size) {\n  vec3 a = abs(d);\n  float face, u, v;\n  if (a.x >= a.y && a.x >= a.z) { face = d.x > 0. ? 0. : 1.; u = d.y / a.x; v = d.z / a.x; }\n  else if (a.y >= a.z) { face = d.y > 0. ? 2. : 3.; u = d.x / a.y; v = d.z / a.y; }\n  else { face = d.z > 0. ? 4. : 5.; u = d.x / a.z; v = d.y / a.z; }\n  vec2 g = atan(vec2(u, v)) / (PI / 4.) * cells, id = floor(g);\n  vec3 key = vec3(id, face * 13. + cells), rnd = cell(key);\n  if (rnd.x > keep) return vec3(0);\n  vec2 p = (g - id - .2 - .6 * cell(key + vec3(701, 337, 11)).xy) * (PI / 4.) / cells;\n  /* Never smaller than about a pixel, keeping total flux: no twinkling. */\n  float s0 = size * (.8 + .7 * rnd.y * rnd.y), s = max(s0, .8 * 2. * uTanHalf / uRes.y);\n  return planck(mix(2800., 13000., rnd.z * rnd.z)) * (.05 + 1.6 * pow(rnd.y, 9.))\n       * (s0 * s0) / (s * s) * exp(-dot(p, p) / (s * s));\n}\n/* The nebula never changes, so it is evaluated once into an equirect map. */\nvec3 nebula(vec3 d) {\n  float b = dot(d, normalize(vec3(.32, -.28, .90))) / .30;\n  float cloud = .5 + fbm(d * 2.6, 5), dust = smoothstep(.35, .75, .5 + fbm(d * 5.5 + vec3(4, 9, 2), 5));\n  return exp(-b * b) * max(cloud, 0.) * (1. - .75 * dust)\n       * mix(vec3(.010, .017, .034), vec3(.036, .019, .016), clamp(cloud, 0., 1.));\n}\nvec3 sky(vec3 d) {\n  return (starLayer(d, 45., .20, .0005) * 2.6 + starLayer(d, 110., .20, .0004)\n        + starLayer(d, 220., .20, .00034) * .4) * uStars\n        + uNebula * textureLod(uSky, vec2(atan(d.y, d.x) / TAU + .5, acos(clamp(d.z, -1., 1.)) / PI), 0.).rgb;\n}\n\nvec2 rhs(vec2 y) { return vec2(y.y, y.x * (3. * y.x - 1.)); }\nvec2 rk4(vec2 y, float h) {\n  vec2 a = rhs(y), b = rhs(y + .5 * h * a), c = rhs(y + .5 * h * b), d = rhs(y + h * c);\n  return y + h / 6. * (a + 2. * b + 2. * c + d);\n}\n\n/* Light and opacity where the ray meets the disk; g is returned for the map. */\nvec4 disk(float r, vec3 pos, vec3 rd, float lz, float lperp, float lapse0, float jit, out float gfull) {\n  float grav = sqrt(1. - 2. / r) / lapse0;\n  gfull = sqrt(1. - 3. / r) / (1. - lz / (r * sqrt(r))) / lapse0;\n  if (uView != 0) return vec4(0);\n  float g = pow(grav, uRedshift) * pow(gfull / grav, uDoppler);\n  float mu = clamp(gfull * lapse0 * lperp / r, .02, 1.);\n  float x = sqrt(uRin / r), T = x * sqrt(x) * sqrt(sqrt(max(1. - x, 0.))) / .4880092;\n  float env = (1. - smoothstep(.30 * uRout, uRout, r)) * smoothstep(uRin, uRin * 1.06, r);\n  if (env <= 0.) return vec4(0);\n  /* One depth sample per frame, jittered; accumulation integrates the slab. */\n  vec3 q = pos * r + rd * (uHeight * r * .12 / max(abs(rd.z), .12) * jit);\n  float rq = max(length(q.xy), uRin * 1.001), aq = atan(q.y, q.x);\n  vec2 t = turbulence(rq, aq);\n  float kn = uKnots > 0. ? uKnots * knots(rq, aq) : 0.;\n  float tau = uTau * env * exp(clamp(uTurb * 2.6 * t.x, -4., 2.)) * (1. + kn);\n  float al = 1. - exp(-tau / mu);\n  float Tobs = g * T * max(1. + .22 * uTurb * t.y + .10 * kn, .3);\n  float fil = mix(1., clamp(exp(1.7 * t.x), .12, 3.), min(uTurb, 1.));\n  return vec4(uGain * fil * pow(Tobs, 4. * uIexp) * planck(uKelvin * pow(Tobs, uTexp)), al);\n}\n\nvec3 gColour(float g) {   /* blue: shifted up, white: g = 1, red: shifted down */\n  float s = clamp((g - 1.) / .5, -1., 1.);\n  return s > 0. ? mix(vec3(.86), vec3(.05, .20, .85), s) : mix(vec3(.86), vec3(.75, .04, .03), -s);\n}\n\nvoid main() {\n  if (uView == 20) {\n    vec2 a = gl_FragCoord.xy / uRes * vec2(TAU, PI);\n    frag = vec4(nebula(vec3(-sin(a.y) * cos(a.x), -sin(a.y) * sin(a.x), cos(a.y))), 1.);\n    return;\n  }\n  vec2 ndc = (2. * (gl_FragCoord.xy + uJitter) - uRes) / uRes.y - uPan;\n  vec3 d = normalize(uBasis * vec3(ndc * uTanHalf, 1.));\n  float r0 = length(uCam);\n  vec3 er = uCam / r0;\n  float cpsi = dot(d, er);\n  vec3 tang = d - cpsi * er;\n  float spsi = max(length(tang), 1e-6);\n  vec3 e2 = tang / spsi;\n  float u0 = 1. / r0, lapse0 = sqrt(1. - 2. * u0), b = r0 * spsi / lapse0;\n  vec2 y = vec2(u0, -cpsi / spsi * u0 * lapse0);\n  float lz = -b * (er.x * e2.y - er.y * e2.x), lperp = sqrt(max(b * b - lz * lz, 0.));\n  float phic = atan(-er.z, e2.z);\n  if (phic <= 1e-6) phic += PI;\n  if (phic <= 1e-6) phic += PI;\n\n  float phi = 0., trans = 1., g1 = 0., r1 = 0.;\n  int status = 2, nc = 0;\n  vec3 acc = vec3(0);\n  for (int i = 0; i < 260; i++) {\n    float h = min(uMaxDPhi, uMaxDU / (abs(y.y) + 1e-6));\n    bool land = phi + h >= phic;\n    if (land) h = phic - phi;\n    vec2 n = rk4(y, h);\n    if (n.x <= 0.) {                          /* escaped */\n      float s = clamp(-y.x / min(y.y, -1e-9), 0., h);\n      for (int k = 0; k < 2; k++) {\n        vec2 t = rk4(y, s);\n        s = clamp(s - t.x / min(t.y, -1e-9), 0., h);\n      }\n      phi += s; status = 1; break;\n    }\n    if (n.x >= .5) { status = 0; break; }     /* r <= 2m: captured */\n    y = n; phi += h;\n    if (land) {\n      phic += PI;\n      nc++;\n      float r = 1. / y.x;\n      if (nc == 1) r1 = r;\n      if (r > uRin && r < uRout && nc <= uMaxCross) {\n        vec3 pos = cos(phi) * er + sin(phi) * e2;\n        vec3 rd = normalize(-y.y * pos + y.x * (-sin(phi) * er + cos(phi) * e2));\n        float jit = uSample < 0. ? 0. : 3. * (cell(vec3(gl_FragCoord.xy, uSample * 8. + float(nc))).x - .5);\n        float g;\n        vec4 e = disk(r, pos, rd, lz, lperp, lapse0, jit, g);\n        if (nc == 1) g1 = g;\n        if (uView == 0) { acc += trans * e.a * e.rgb; trans *= 1. - e.a; }\n        else if (uView == 1) { acc = gColour(g); trans = 0.; }\n        else if (uView == 2) {\n          acc = nc == 1 ? vec3(.90, .52, .12) : nc == 2 ? vec3(.10, .50, .85) : vec3(.85, .85, .80);\n          acc *= .55 + .45 * step(.5, fract(log(r) * 4.));\n          trans = 0.;\n        }\n        if (trans < .004) { status = 3; break; }\n      }\n    }\n  }\n  if (uView == 10) { frag = vec4(phi, float(status), r1, g1); return; }\n  if (uView == 11) { frag = vec4(d, 1.); return; }\n  if (status == 1) acc += trans * sky(cos(phi) * er + sin(phi) * e2) * (uView == 0 ? 1. : .35);\n  frag = vec4(min(acc, vec3(200.)), 1.);\n}\n";
+
+const canvas = $("c");
+const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, powerPreference: "high-performance" });
+if (!gl) fail("Browser ini tidak mendukung WebGL2.");
+if (!gl.getExtension("EXT_color_buffer_float")) fail("GPU ini tidak mendukung render ke tekstur float.");
+gl.getExtension("OES_texture_float_linear");
+canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); $("err").textContent = "Koneksi ke GPU terputus. Muat ulang halaman."; $("err").hidden = false; });
+
+// ---------------------------------------------------------------- programs
+const VS = `#version 300 es
+void main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2. - 1., 0, 1); }`;
+const H = `#version 300 es
+precision highp float; out vec4 o; uniform sampler2D a, b; uniform vec2 px; uniform float k; uniform vec2 dir;`;
+function program(fs) {
+  const p = gl.createProgram();
+  for (const [t, s] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(t);
+    gl.shaderSource(sh, s); gl.compileShader(sh); gl.attachShader(p, sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) fail("Shader gagal dikompilasi:\n" + gl.getShaderInfoLog(sh));
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) fail("Shader gagal ditautkan:\n" + gl.getProgramInfoLog(p));
+  const u = {};
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
+    const n = gl.getActiveUniform(p, i).name;
+    u[n] = gl.getUniformLocation(p, n);
+  }
+  return { p, u };
+}
+const trace = program(fragSrc);
+const blend = program(H + `void main(){ ivec2 c = ivec2(gl_FragCoord.xy); o = mix(texelFetch(b, c, 0), texelFetch(a, c, 0), k); }`);
+const down = program(H + `void main(){ vec2 t = gl_FragCoord.xy * px; vec3 s = vec3(0);
+  for (int i = 0; i < 4; i++) s += texture(a, t + (vec2(i & 1, i >> 1) - .5) * dir).rgb;
+  s *= .25; float l = max(s.r, max(s.g, s.b)); o = vec4(k > 0. ? s * smoothstep(k * .5, k * 1.5, l) : s, 1); }`);
+const blur = program(H + `void main(){ vec2 t = gl_FragCoord.xy * px; vec3 s = texture(a, t).rgb * .2270; 
+  s += (texture(a, t + dir * 1.3846).rgb + texture(a, t - dir * 1.3846).rgb) * .3162;
+  s += (texture(a, t + dir * 3.2308).rgb + texture(a, t - dir * 3.2308).rgb) * .0703; o = vec4(s, 1); }`);
+// AgX: polynomial fit of Blender's view transform (B. Wrensch), so the page
+// looks close to, but not identical with, the Cycles frames.
+const tone = program(H + `uniform sampler2D b1, b2, b3; uniform bool plain;
+vec3 agx(vec3 c){
+  c = mat3(.842479062253094,.0423282422610123,.0423756549057051,.0784335999999992,.878468636469772,.0784336,.0792237451477643,.0791661274605434,.879142973793104) * c;
+  c = clamp((log2(max(c, 1e-10)) + 12.47393) / 16.5, 0., 1.);
+  vec3 x2 = c * c, x4 = x2 * x2;
+  c = 15.5 * x4 * x2 - 40.14 * x4 * c + 31.96 * x4 - 6.868 * x2 * c + .4298 * x2 + .1191 * c - .00232;
+  c = pow(max(c, 0.), vec3(1.18));
+  c = mix(vec3(dot(c, vec3(.2126,.7152,.0722))), c, 1.12);
+  c = mat3(1.19687900512017,-.0528968517574562,-.0529716355144438,-.0980208811401368,1.15190312990417,-.0980434501171241,-.0990297440797205,-.0989611768448433,1.15107367264116) * c;
+  return clamp(c, 0., 1.);
+}
+void main(){ vec2 t = gl_FragCoord.xy * px; vec3 c = texture(a, t).rgb;
+  if (!plain) c = agx(c + k * (texture(b1, t).rgb + texture(b2, t).rgb + texture(b3, t).rgb));
+  else c = pow(clamp(c, 0., 1.), vec3(1. / 2.2));
+  c += (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715)))) - .5) / 255.;
+  o = vec4(c, 1); }`);
+gl.bindVertexArray(gl.createVertexArray());
+
+function target(w, h, fmt = gl.RGBA16F) {
+  const tex = gl.createTexture(), fb = gl.createFramebuffer();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, fmt, w, h);
+  const f = fmt === gl.RGBA32F ? gl.NEAREST : gl.LINEAR;
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, f);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, f);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return { tex, fb, w, h };
+}
+const free = (t) => { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb); };
+function draw(prog, dst, tex = {}, set = {}) {
+  gl.useProgram(prog.p);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, dst ? dst.fb : null);
+  const w = dst ? dst.w : canvas.width, h = dst ? dst.h : canvas.height;
+  gl.viewport(0, 0, w, h);
+  let i = 0;
+  for (const [n, t] of Object.entries(tex)) {
+    gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t.tex); gl.uniform1i(prog.u[n], i++);
+  }
+  gl.uniform2f(prog.u.px, 1 / w, 1 / h);
+  for (const [n, v] of Object.entries(set)) Array.isArray(v) ? gl.uniform2fv(prog.u[n], v) : gl.uniform1f(prog.u[n], v);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+// ------------------------------------------------------------------- state
+const D = cfg.disk;
+const defaults = {
+  dist: 88, elev: 6, azim: -20, panX: 0, panY: 0, fov: 24, speed: cfg.time.time_scale_m_per_second,
+  rout: D.r_outer, gain: D.emission_gain, turb: D.turbulence_strength, tau: D.optical_depth, kelvin: D.display_peak_temperature_K,
+  stars: 1, nebula: 1, bloom: 1, doppler: 1, redshift: 1, higher: 1, view: 0, quality: 0, spin: 0,
+};
+const S = { ...defaults };          // what the user asked for
+const eye = { ...defaults };        // eased camera actually drawn
+const camKeys = ["dist", "elev", "azim", "panX", "panY", "fov"];
+let playing = true, time = 0, samples = 0, dragging = false, dirty = true;
+
+const fmt = (n, d = 0) => n.toLocaleString("id-ID", { minimumFractionDigits: d, maximumFractionDigits: d });
+const sliders = {
+  "g-cam": [["dist", "Jarak kamera", 10, 200, .5, (v) => fmt(v) + " m"], ["elev", "Elevasi", -89, 89, .1, (v) => fmt(v, 1) + "°"],
+            ["azim", "Azimut", -180, 180, .5, (v) => fmt(v) + "°"], ["fov", "Sudut pandang", 8, 90, .5, (v) => fmt(v) + "°"]],
+  "g-time": [["speed", "Kecepatan waktu", 0, 60, .5, (v) => fmt(v, 1) + " m/detik"]],
+  "g-disk": [["rout", "Radius luar", 10, 80, 1, (v) => fmt(v) + " m"], ["gain", "Kecerahan", .1, 6, .05, (v) => fmt(v, 2)],
+             ["tau", "Kepadatan", .05, 4, .05, (v) => fmt(v, 2)], ["turb", "Turbulensi", 0, 1.8, .05, (v) => fmt(v, 2)],
+             ["kelvin", "Suhu warna puncak", 2500, 14000, 100, (v) => fmt(v) + " K"]],
+  "g-sky": [["stars", "Bintang", 0, 4, .05, (v) => fmt(v, 2)], ["nebula", "Nebula", 0, 6, .1, (v) => fmt(v, 1)], ["bloom", "Bloom", 0, 4, .1, (v) => fmt(v, 1)]],
+};
+const ui = {};
+for (const [box, list] of Object.entries(sliders)) for (const [k, name, min, max, step, show] of list) {
+  const l = document.createElement("label"), o = document.createElement("output"), r = document.createElement("input");
+  l.className = "s"; r.type = "range"; Object.assign(r, { min, max, step, id: "s-" + k });
+  l.append(name, o, r); $(box).append(l);
+  r.oninput = () => { S[k] = +r.value; o.textContent = show(S[k]); touch(); };
+  ui[k] = () => { r.value = S[k]; o.textContent = show(S[k]); };
+}
+const checks = ["doppler", "redshift", "higher", "spin"];
+const legends = ["", "Biru: g > 1, mendekat. Putih: g = 1. Merah: g < 1, menjauh atau dekat horizon.",
+  "Oranye: citra langsung. Biru: citra kedua. Putih: photon ring. Garis menandai radius."];
+for (const k of checks) $(k).onchange = () => { S[k] = +$(k).checked; touch(); };
+$("view").onchange = () => { S.view = +$("view").value; $("legend").textContent = legends[S.view]; touch(); };
+$("quality").onchange = () => { S.quality = +$("quality").value; auto = ceiling = 1; good = slow = hold = 0; trial = null; touch(); };
+function syncUI() {
+  for (const f of Object.values(ui)) f();
+  for (const k of checks) $(k).checked = !!S[k];
+  $("view").value = S.view; $("quality").value = S.quality; $("legend").textContent = legends[S.view];
+}
+const touch = () => { dirty = true; };
+const views = { Sinematik: { elev: 4, dist: 74, fov: 28 }, Miring: { elev: 25, dist: 100, fov: 28 }, Atas: { elev: 88, dist: 120, fov: 34 } };
+for (const [n, v] of Object.entries(views)) {
+  const b = document.createElement("button");
+  b.textContent = n; b.onclick = () => { Object.assign(S, v, { panX: 0, panY: 0 }); syncUI(); touch(); };
+  $("views").append(b);
+}
+const setPlay = (p) => { playing = p; $("play").textContent = p ? "Jeda" : "Putar"; touch(); };
+$("play").onclick = () => setPlay(!playing);
+$("reset").onclick = () => { Object.assign(S, defaults); time = 0; setPlay(true); syncUI(); };
+$("close").onclick = () => { $("panel").hidden = true; $("open").hidden = false; $("open").focus(); };
+$("open").onclick = () => { $("panel").hidden = false; $("open").hidden = true; $("close").focus(); };
+
+// ------------------------------------------------------------- interaction
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const wrap = (a) => ((a + 180) % 360 + 360) % 360 - 180;
+function orbit(dx, dy) {
+  S.azim = wrap(S.azim - dx); S.elev = clamp(S.elev + dy, -89, 89); syncUI(); touch();
+}
+const zoom = (f) => { S.dist = clamp(S.dist * f, 10, 200); syncUI(); touch(); };
+const pan = (dx, dy) => { S.panX = clamp(S.panX + dx, -2, 2); S.panY = clamp(S.panY + dy, -1.5, 1.5); touch(); };
+const ptr = new Map();
+let pinch = 0, mouse = null;
+canvas.oncontextmenu = (e) => e.preventDefault();
+canvas.onpointerdown = (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  ptr.set(e.pointerId, { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey });
+  dragging = true; canvas.classList.add("drag"); pinch = 0;
+};
+canvas.onpointermove = (e) => {
+  mouse = { x: e.clientX, y: e.clientY };
+  const p = ptr.get(e.pointerId);
+  if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y, h = innerHeight;
+  p.x = e.clientX; p.y = e.clientY;
+  if (ptr.size === 2) {
+    const [a, b] = [...ptr.values()], d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinch) zoom(pinch / d);
+    pinch = d; pan(dx / h, -dy / h);
+  } else if (p.pan) pan(2 * dx / h, -2 * dy / h);
+  else orbit(dx * .25, dy * .18);
+};
+canvas.onpointerup = canvas.onpointercancel = (e) => {
+  ptr.delete(e.pointerId); pinch = 0;
+  if (!ptr.size) { dragging = false; canvas.classList.remove("drag"); }
+};
+canvas.onpointerleave = () => { if (!ptr.size) mouse = null; };
+canvas.addEventListener("wheel", (e) => { e.preventDefault(); zoom(Math.exp(clamp(e.deltaY * (e.deltaMode ? 20 : 1), -200, 200) * .0012)); }, { passive: false });
+canvas.ondblclick = () => { S.panX = S.panY = 0; touch(); };
+addEventListener("keydown", (e) => {
+  if (/^(INPUT|SELECT|BUTTON)$/.test(e.target.tagName) || e.ctrlKey || e.altKey || e.metaKey) return;
+  const a = { ArrowLeft: () => orbit(4, 0), ArrowRight: () => orbit(-4, 0), ArrowUp: () => orbit(0, 2), ArrowDown: () => orbit(0, -2),
+    "+": () => zoom(.92), "=": () => zoom(.92), "-": () => zoom(1.08), " ": () => setPlay(!playing) }[e.key];
+  if (a) { e.preventDefault(); a(); }
+});
+
+// --------------------------------------------------------------- rendering
+const rad = Math.PI / 180;
+function camera(c) {
+  // Exactly in the disk plane every ray would graze it; stay a hair above.
+  const el = (Math.abs(c.elev) < .05 ? .05 : c.elev) * rad, az = c.azim * rad;
+  const ce = Math.cos(el), se = Math.sin(el), ca = Math.cos(az), sa = Math.sin(az);
+  return { pos: [c.dist * ce * ca, c.dist * ce * sa, c.dist * se],
+    basis: [-sa, ca, 0, -se * ca, -se * sa, ce, -ce * ca, -ce * sa, -se], tan: Math.tan(c.fov * rad / 2) };
+}
+function traceTo(dst, view, jitter, sample, c = eye) {
+  const u = trace.u, k = camera(c);
+  gl.useProgram(trace.p);
+  const f = (n, v) => gl.uniform1f(u[n], v);
+  gl.uniform2f(u.uRes, dst.w, dst.h); gl.uniform2f(u.uJitter, ...jitter); gl.uniform2f(u.uPan, c.panX, c.panY);
+  gl.uniform3f(u.uCam, ...k.pos); gl.uniformMatrix3fv(u.uBasis, false, k.basis);
+  f("uTanHalf", k.tan); f("uTime", time); f("uSample", sample);
+  f("uRin", D.r_inner); f("uRout", S.rout); f("uTau", S.tau); f("uHeight", D.scale_height); f("uTurb", S.turb);
+  f("uKnots", D.hotspot_strength); f("uLife", cfg.time.eddy_lifetime_m); f("uPre", cfg.time.pre_shear_m); f("uSeed", D.seed);
+  f("uKelvin", S.kelvin); f("uTexp", D.display_temperature_exponent); f("uIexp", D.display_intensity_exponent); f("uGain", S.gain);
+  f("uDoppler", S.doppler); f("uRedshift", S.redshift); f("uStars", S.stars); f("uNebula", S.nebula);
+  f("uMaxDPhi", cfg.solver.max_dphi); f("uMaxDU", cfg.solver.max_du);
+  gl.uniform1i(u.uMaxCross, S.higher ? cfg.solver.max_disk_crossings : 1); gl.uniform1i(u.uView, view);
+  draw(trace, dst, view === 20 ? {} : { uSky: nebulaMap });
+}
+let nebulaMap = null;
+{ const map = target(2048, 1024); gl.bindTexture(gl.TEXTURE_2D, null); traceTo(map, 20, [0, 0], -1); nebulaMap = map;
+  gl.bindTexture(gl.TEXTURE_2D, map.tex); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); }
+let T = null, scale = 0;
+function resize(s) {
+  const dpr = Math.min(devicePixelRatio || 1, 1.5);
+  const W = Math.max(2, Math.round(innerWidth * dpr)), Ht = Math.max(2, Math.round(innerHeight * dpr));
+  if (T && canvas.width === W && canvas.height === Ht && s === scale) return;
+  canvas.width = W; canvas.height = Ht; scale = s;
+  if (T) Object.values(T).forEach(free);
+  const w = Math.max(2, Math.round(W * s)), h = Math.max(2, Math.round(Ht * s));
+  T = { cur: target(w, h), a: target(w, h), b: target(w, h) };
+  for (const n of [1, 2, 3]) for (const c of "xy") T["g" + n + c] = target(Math.max(2, w >> (n * 2 - 1)), Math.max(2, h >> (n * 2 - 1)));
+  samples = 0;
+}
+const halton = (i, b) => { let f = 1, r = 0; while (i) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; };
+
+let auto = 1, ceiling = 1, slow = 0, good = 0, last = performance.now(), fps = 60, idle = 0, frameNo = 0;
+let avg = 16, trial = null, hold = 0;
+const levels = [1, .85, .7, .6, .5, .4];
+function tune(ms) {      // automatic resolution: aim for 30 FPS or better
+  avg += (Math.min(ms, 100) - avg) * .1;
+  if (hold > 0) { hold--; return; }
+  const i = levels.indexOf(auto);
+  if (trial && ++trial.n > 40) {      // did the last drop actually help?
+    if (avg > trial.ms * .93) { auto = trial.from; hold = 600; }   // no: not GPU-bound, undo
+    trial = null; slow = good = 0;
+    return;
+  }
+  if (trial) return;
+  if (avg > 36) { slow++; good = 0; } else { slow = 0; good = avg < 20 ? good + 1 : 0; }
+  if (slow > 15 && i < levels.length - 1) { trial = { from: auto, ms: avg, n: 0 }; auto = ceiling = levels[i + 1]; slow = 0; }
+  else if (good > 240 && i > 0 && levels[i - 1] <= ceiling) { auto = levels[i - 1]; good = 0; }
+  else if (good > 900) { ceiling = 1; good = 0; }   // the view may have become cheaper
+}
+function frame(now) {
+  requestAnimationFrame(frame);
+  const ms = now - last; last = now;
+  if (ms > 400) return;                       // tab was hidden
+  const dt = ms / 1000;
+  fps += (1 / Math.max(dt, .001) - fps) * .05;
+  if (S.spin && !dragging) { S.azim = wrap(S.azim + 6 * dt); ui.azim(); }
+  let moving = false;
+  const ease = 1 - Math.exp(-dt * 14);        // same feel at any frame rate
+  for (const k of camKeys) {
+    let d = S[k] - eye[k];
+    if (k === "azim") d = wrap(d);
+    if (Math.abs(d) > 1e-3 * (k.startsWith("pan") ? .1 : 1)) { eye[k] += d * ease; moving = true; } else eye[k] = S[k];
+  }
+  if (playing) time += S.speed * dt;
+  const running = playing && S.speed > 0;
+  const still = !moving && !dirty && !running;
+  idle = still ? idle + ms : 0;
+  if (!still) tune(ms);
+  // Paused and untouched: refine at full resolution, then stop using the GPU.
+  resize(S.quality || (idle > 250 ? 1 : auto));
+  if (moving || dirty) samples = 0;
+  dirty = false;
+  if (still && samples >= 96) return hud();
+  const n = ++frameNo, jitter = samples || !moving ? [halton(n % 64 + 1, 2) - .5, halton(n % 64 + 1, 3) - .5] : [0, 0];
+  // Depth jitter only averages out on a still image; in motion it is grain.
+  traceTo(T.cur, S.view, jitter, still ? n % 1024 : -1);
+  // Still image: true average. Animation: short exponential average (AA).
+  const k = samples === 0 ? 1 : running ? Math.max(.28, 1 / (samples + 1)) : 1 / (samples + 1);
+  draw(blend, T.b, { a: T.cur, b: T.a }, { k });
+  [T.a, T.b] = [T.b, T.a];
+  samples++;
+  let src = T.a;
+  for (const i of [1, 2, 3]) {
+    const x = T[`g${i}x`], y = T[`g${i}y`];
+    draw(down, x, { a: src }, { dir: [1 / x.w, 1 / x.h], k: i === 1 ? 1 : 0 });
+    draw(blur, y, { a: x }, { dir: [1 / x.w, 0] });
+    draw(blur, x, { a: y }, { dir: [0, 1 / x.h] });
+    src = x;
+  }
+  gl.useProgram(tone.p); gl.uniform1i(tone.u.plain, S.view ? 1 : 0);
+  draw(tone, null, { a: T.a, b1: T.g1x, b2: T.g2x, b3: T.g3x }, { k: .035 * S.bloom });
+  hud();
+}
+
+let hudAt = 0;
+function rayAt(x, y) {
+  const k = camera(eye), X = (2 * x - innerWidth) / innerHeight - eye.panX, Y = (innerHeight - 2 * y) / innerHeight - eye.panY, B = k.basis;
+  const d = [0, 1, 2].map((i) => (X * B[i] + Y * B[i + 3]) * k.tan + B[i + 6]), l = Math.hypot(...d);
+  return traceRay(k.pos, d.map((v) => v / l));
+}
+function hud() {
+  const now = performance.now();
+  if (now - hudAt < 120) return;
+  hudAt = now;
+  const state = samples >= 96 && !playing ? "halus" : fmt(fps) + " FPS";
+  $("cam").textContent = `Kamera r = ${fmt(eye.dist, 1)} m, elevasi ${fmt(eye.elev, 1)}°. Resolusi ${fmt(scale * 100)}%, ${state}.`;
+  if (!mouse) return ($("probe").textContent = "");
+  const h = rayAt(mouse.x, mouse.y);
+  const hit = h.hits.find((q) => q.r > D.r_inner && q.r < S.rout && (S.higher || q.order === 1));
+  $("probe").textContent = hit ? `Kursor: disk r = ${fmt(hit.r, 1)} m, ${["", "citra langsung", "citra kedua"][hit.order] || "photon ring"}, g = ${fmt(hit.g, 2)}, v = ${fmt(Math.sqrt(1 / (hit.r - 2)), 2)} c`
+    : h.status === 0 ? `Kursor: cahaya ditangkap horizon (b = ${fmt(h.b, 2)} m < 5,20 m)` : `Kursor: langit, cahaya dibelokkan ${fmt(h.deflection / rad, 1)}°`;
+}
+
+// -------------------------------------------------- solver check (float32 GPU)
+function runTest() {
+  const w = 480, h = 270, t = target(w, h, gl.RGBA32F), c = { ...eye, panX: 0, panY: 0 };
+  const read = (v) => { traceTo(t, v, [0, 0], -1, c); const a = new Float32Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, a); return a; };
+  // Diagnostics record the first disk hit but must not stop the ray there.
+  const r = validate(read(11), read(10), camera(c).pos, D.r_inner, S.rout);
+  free(t); touch();
+  return r;
+}
+$("run-test").onclick = () => {
+  const r = runTest();
+  $("test").textContent = `${r.ok ? "Cocok" : "TIDAK cocok"} pada ${fmt(r.rays)} sinar.\nSalah klasifikasi horizon: ${r.wrong}\nGalat sudut keluar: ${r.angle.toExponential(1)} rad\nGalat radius disk: ${r.radius.toExponential(1)}\nGalat g: ${r.g.toExponential(1)}` +
+    (r.bc ? `\nb kritis terukur: ${fmt(r.bc, 3)} m (teori 5,196)` : "");
+};
+// GPU milliseconds per traced megapixel for the current view.
+function bench(n = 12) {
+  const t = target(800, 600), one = new Float32Array(4), read = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, one);
+  traceTo(t, 0, [0, 0], -1); read();
+  const t0 = performance.now();
+  for (let i = 0; i < n; i++) { traceTo(t, 0, [0, 0], -1); read(); }
+  const ms = (performance.now() - t0) / n / .48;
+  free(t); touch();
+  return ms;
+}
+window.BH = { bench, S, eye, runTest, rayAt, get info() { return { fps, scale, auto, samples, time, playing, gpu: gl.getParameter((gl.getExtension("WEBGL_debug_renderer_info") || { UNMASKED_RENDERER_WEBGL: gl.RENDERER }).UNMASKED_RENDERER_WEBGL), err: gl.getError() }; } };
+addEventListener("resize", touch);
+syncUI();
+requestAnimationFrame(frame);
+
+</script>
+</body>
+</html>

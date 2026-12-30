@@ -1,0 +1,277 @@
+/* SCIENTIFIC MODE: numerical null-geodesic ray tracing inside Cycles.
+ *
+ * Every camera sample that reaches the lens dome is traced backwards through
+ * the Schwarzschild metric by integrating u'' + u = 3 u^2 (u = 1/r, G=c=M=1)
+ * with adaptive RK4.  Disk light is collected at every equatorial crossing, so
+ * secondary images and the photon ring come out of the integration; none of
+ * them is drawn.  Lengths are in units of m = GM/c^2.
+ *
+ * //@LUT@ is replaced by build_scene.py with Planck colours computed in
+ * physics/accretion_disk.py.
+ */
+
+#define LUT_N 24
+#define LUT_TMIN 1000.0
+#define LUT_TMAX 16000.0
+#define PEAK_NORM 0.4880092   /* max of x^1.5 (1-x)^0.25, at x = 6/7 */
+
+color planck_colour(float T)
+{
+    color lut[LUT_N] = { /*@LUT@*/ };
+    float x = clamp(log(max(T, 1.0) / LUT_TMIN) / log(LUT_TMAX / LUT_TMIN), 0.0, 1.0) * (LUT_N - 1);
+    int i = min((int)x, LUT_N - 2);
+    /* Below the table the light fades out instead of staying deep red. */
+    return mix(lut[i], lut[i + 1], x - i) * smoothstep(300.0, LUT_TMIN, T);
+}
+
+float fbm(point p, int octaves)
+{
+    float a = 0.5, s = 0.0;
+    point q = p;
+    for (int i = 0; i < octaves; i++) {
+        s += a * noise("snoise", q);
+        q = q * 2.07 + vector(17.3, 5.1, 9.7);
+        a *= 0.52;
+    }
+    return s;
+}
+
+/* Turbulence of one eddy generation.  The pattern is a function of the
+ * initial angle theta0 = theta - Omega(r) * age, i.e. every fluid element
+ * follows theta = theta0 + Omega t exactly. */
+void eddies(float r, float phi, float age, float seed, output float density, output float heat)
+{
+    float q = phi - age / (r * sqrt(r));
+    float c = cos(q), s = sin(q);
+    point sd = point(seed * 31.7, seed * 17.9, seed * 7.3);
+    float lr = 9.0 * log(r);                   /* structure scales with radius */
+    float broad = fbm(point(1.5 * c, 1.5 * s, 0.45 * lr) + sd, 3);
+    float mid   = fbm(point(3.6 * c, 3.6 * s, 1.5 * lr) + sd * 1.7, 3);
+    float fine  = fbm(point(5.0 * c, 5.0 * s, 6.5 * lr) + sd * 2.3, 3);
+    density = 1.25 * broad + 1.15 * mid + 1.0 * fine;
+    heat = broad + 0.6 * mid;
+}
+
+void turbulence_field(float r, float phi, float t, float life, float pre, float seed,
+                      output float density, output float heat)
+{
+    /* Two overlapping generations, half a lifetime apart.  Cross-fading keeps
+     * shear from winding the pattern up without limit.  Dividing by the weight
+     * norm keeps the contrast constant, so there is no brightness pulsing. */
+    float x0 = t / life + 0.25, x1 = x0 + 0.5;
+    float f0 = x0 - floor(x0), f1 = x1 - floor(x1);
+    float w0 = sin(M_PI * f0), w1 = sin(M_PI * f1);
+    w0 *= w0; w1 *= w1;
+    float n = sqrt(w0 * w0 + w1 * w1);
+    float d0, h0, d1, h1;
+    eddies(r, phi, pre + f0 * life, seed + floor(x0) * 2.0, d0, h0);
+    eddies(r, phi, pre + f1 * life, seed + floor(x1) * 2.0 + 1.0, d1, h1);
+    density = (w0 * d0 + w1 * d1) / n;
+    heat = (w0 * h0 + w1 * h1) / n;
+}
+
+/* Plasma knots: each lives on its own ring and moves with that ring's Omega. */
+float plasma_knots(float r, float phi, float t, float seed)
+{
+    float dr = 0.045 * r;                       /* log-spaced rings */
+    float ring = floor(log(r) / 0.045);
+    float sum = 0.0;
+    for (int k = -1; k <= 1; k++) {
+        float i = ring + k;
+        float rc = exp((i + 0.5) * 0.045);
+        float n = floor(M_2PI * 3.0);
+        float q = (phi - t / (rc * sqrt(rc))) / M_2PI + noise("cell", i, seed);
+        q = (q - floor(q)) * n;
+        float j = floor(q);
+        float pick = noise("cell", point(i, j, seed + 3.0));
+        if (pick > 0.72) {
+            float x = (q - j - 0.5) / 0.16;
+            float y = (r - rc) / (0.45 * dr);
+            sum += exp(-x * x - y * y) * (pick - 0.72) / 0.28;
+        }
+    }
+    return sum;
+}
+
+/* One layer of point stars on a cube map, unresolved size, power-law flux. */
+color star_layer(vector d, float cells, float keep, float size)
+{
+    vector a = vector(fabs(d[0]), fabs(d[1]), fabs(d[2]));
+    float face, u, v;
+    if (a[0] >= a[1] && a[0] >= a[2]) { face = d[0] > 0 ? 0 : 1; u = d[1] / a[0]; v = d[2] / a[0]; }
+    else if (a[1] >= a[2])            { face = d[1] > 0 ? 2 : 3; u = d[0] / a[1]; v = d[2] / a[1]; }
+    else                              { face = d[2] > 0 ? 4 : 5; u = d[0] / a[2]; v = d[1] / a[2]; }
+    float gu = atan(u) / M_PI_4 * cells, gv = atan(v) / M_PI_4 * cells;
+    float iu = floor(gu), iv = floor(gv);
+    point id = point(iu + 0.5, iv + 0.5, face * 13.0 + cells);
+    color rnd = noise("cell", id);
+    if (rnd[0] > keep) return color(0);
+    color pos = noise("cell", id + vector(71.0, 37.0, 11.0));
+    float x = (gu - iu - 0.2 - 0.6 * pos[0]) * M_PI_4 / cells;
+    float y = (gv - iv - 0.2 - 0.6 * pos[1]) * M_PI_4 / cells;
+    float flux = 0.05 + 1.6 * pow(rnd[1], 9.0);
+    float s = size * (0.8 + 0.7 * rnd[1] * rnd[1]);
+    return planck_colour(mix(2800.0, 13000.0, rnd[2] * rnd[2])) * flux * exp(-(x * x + y * y) / (s * s));
+}
+
+color sky(vector d, float stars, float nebula)
+{
+    color c = (star_layer(d, 45.0, 0.20, 0.00050) * 3.2 + star_layer(d, 110.0, 0.22, 0.00040) * 1.0
+               + star_layer(d, 220.0, 0.25, 0.00034) * 0.35) * stars;
+    if (nebula > 0.0) {
+        vector n = normalize(vector(0.32, -0.28, 0.90));
+        float band = exp(-pow(dot(d, n) / 0.30, 2.0));
+        float cloud = 0.5 + fbm(point(d * 2.6), 5);
+        float dust = smoothstep(0.35, 0.75, 0.5 + fbm(point(d * 5.5) + vector(4, 9, 2), 5));
+        c += nebula * band * max(cloud, 0.0) * (1.0 - 0.75 * dust)
+             * mix(color(0.010, 0.017, 0.034), color(0.036, 0.019, 0.016), clamp(cloud, 0, 1));
+    }
+    return c;
+}
+
+void rhs_step(float u, float w, float h, output float un, output float wn)
+{
+    float k1w = u * (3.0 * u - 1.0);
+    float u2 = u + 0.5 * h * w,  w2 = w + 0.5 * h * k1w;
+    float k2w = u2 * (3.0 * u2 - 1.0);
+    float u3 = u + 0.5 * h * w2, w3 = w + 0.5 * h * k2w;
+    float k3w = u3 * (3.0 * u3 - 1.0);
+    float u4 = u + h * w3,       w4 = w + h * k3w;
+    float k4w = u4 * (3.0 * u4 - 1.0);
+    un = u + h / 6.0 * (w + 2.0 * w2 + 2.0 * w3 + w4);
+    wn = w + h / 6.0 * (k1w + 2.0 * k2w + 2.0 * k3w + k4w);
+}
+
+shader geodesic_lensing(
+    float CamX = 60, float CamY = 0, float CamZ = 8,
+    float UnitsPerM = 1.0,
+    float Time = 0,
+    float RInner = 6, float ROuter = 40,
+    float OpticalDepth = 1.1, float ScaleHeight = 0.10,
+    float Turbulence = 1.0, float Hotspots = 0.6,
+    float EddyLifetime = 150, float PreShear = 55, float Seed = 7,
+    float PeakKelvin = 7000, float TempExponent = 1.25, float IntensityExponent = 0.62,
+    float Gain = 6,
+    float Doppler = 1, float Redshift = 1,
+    float Stars = 1, float Nebula = 1,
+    float MaxDPhi = 0.10, float MaxDU = 0.02, int MaxSteps = 400, int MaxCrossings = 4,
+    int Diagnostic = 0,
+    output color Color = 0)
+{
+    point C = point(CamX, CamY, CamZ) / UnitsPerM;
+    vector d = -normalize(I);          /* Cycles: I points towards the camera */
+    float r0 = length(vector(C));
+    vector er = vector(C) / r0;
+    float cpsi = dot(d, er);
+    vector tang = d - cpsi * er;
+    float spsi = max(length(tang), 1e-6);
+    vector e2 = tang / spsi;
+
+    /* Static-observer initial data; 1/b^2 = w^2 + uu^2 - 2u^3. */
+    float uu = 1.0 / r0;
+    float lapse0 = sqrt(1.0 - 2.0 * uu);
+    float w = -cpsi / spsi * uu * lapse0;
+    float b = r0 * spsi / lapse0;
+    /* The photon travels opposite to the traced ray, hence the sign. */
+    float lz = -b * (er[0] * e2[1] - er[1] * e2[0]);
+    float lperp = sqrt(max(b * b - lz * lz, 0.0));
+
+    /* Angles at which this orbital plane meets the equator: phic + n pi. */
+    float phic = atan2(-er[2], e2[2]);
+    if (phic <= 1e-6) phic += M_PI;
+    if (phic <= 1e-6) phic += M_PI;
+
+    float phi = 0.0, trans = 1.0;
+    int status = 2, ncross = 0, nstep = 0;
+    color acc = 0;
+    float dr[4] = {0, 0, 0, 0};
+    float dg = 0;
+
+    for (int i = 0; i < MaxSteps; i++) {
+        nstep = i + 1;
+        float h = min(MaxDPhi, MaxDU / (fabs(w) + 1e-6));
+        int land = 0;
+        if (phi + h >= phic) { h = phic - phi; land = 1; }
+        float unew, wn;
+        rhs_step(uu, w, h, unew, wn);
+
+        if (unew <= 0.0) {                        /* reached infinity */
+            float s = clamp(-uu / min(w, -1e-9), 0.0, h);
+            for (int k = 0; k < 2; k++) {
+                rhs_step(uu, w, s, unew, wn);
+                s = clamp(s - unew / min(wn, -1e-9), 0.0, h);
+            }
+            phi += s;
+            status = 1;
+            break;
+        }
+        if (unew >= 0.5) { status = 0; break; }   /* r <= 2m: captured */
+        uu = unew; w = wn; phi += h;
+
+        if (land) {
+            phic = phic + M_PI;
+            float r = 1.0 / uu;
+            if (ncross < 4) dr[ncross] = r;
+            ncross += 1;
+            if (r > RInner && r < ROuter) {
+                vector pos = cos(phi) * er + sin(phi) * e2;
+                float az = atan2(pos[1], pos[0]);
+                float Om = 1.0 / (r * sqrt(r));
+                /* g = nu_obs/nu_em = sqrt(1-3/r) / (1 - Omega Lz/E) / lapse(obs)
+                 *   = sqrt(1-2/r) / [gamma (1 - beta cos a)] / lapse(obs).
+                 * Split so either part can be switched off for teaching. */
+                float grav = sqrt(1.0 - 2.0 / r) / lapse0;
+                float gfull = sqrt(1.0 - 3.0 / r) / (1.0 - Om * lz) / lapse0;
+                float dop = gfull / grav;
+                float g = pow(grav, Redshift) * pow(dop, Doppler);
+                if (ncross == 1) dg = gfull;
+                /* Cosine to the disk normal in the gas frame. */
+                float mu = clamp(gfull * lapse0 * lperp / r, 0.02, 1.0);
+
+                float x = sqrt(RInner / r);
+                float T = x * sqrt(x) * sqrt(sqrt(max(1.0 - x, 0.0))) / PEAK_NORM;
+
+                float env = 1.0 - smoothstep(0.30 * ROuter, ROuter, r);
+                float inner = smoothstep(RInner, RInner * 1.06, r);
+
+                /* Slanted path through a slab of scale height H = ScaleHeight*r:
+                 * three samples along the local tangent, jittered per camera
+                 * sample, give the parallax of a thin volume. */
+                float jit = noise("hash", d * 4096.0 + vector(ncross)) - 0.5;
+                vector rd = normalize((-w * pos + uu * (-sin(phi) * er + cos(phi) * e2)));
+                float shift = ScaleHeight * r * 0.12 / max(fabs(rd[2]), 0.12);
+                for (int k = 0; k < 3; k++) {
+                    vector q = pos * r + rd * (shift * (k - 1 + jit));
+                    float rq = max(hypot(q[0], q[1]), RInner * 1.001);
+                    float aq = atan2(q[1], q[0]);
+                    float den, heat;
+                    turbulence_field(rq, aq, Time, EddyLifetime, PreShear, Seed, den, heat);
+                    float knots = Hotspots * plasma_knots(rq, aq, Time, Seed);
+                    float tau = OpticalDepth / 3.0 * inner * env
+                                * exp(clamp(Turbulence * 2.6 * den, -4.0, 2.0)) * (1.0 + knots);
+                    float al = 1.0 - exp(-tau / mu);
+                    float That = T * max(1.0 + 0.22 * Turbulence * heat + 0.10 * knots, 0.3);
+                    float Tobs = g * That;      /* a shifted Planck spectrum is Planckian at gT */
+                    /* Phenomenological: denser filaments dissipate more. */
+                    float fil = mix(1.0, clamp(exp(1.7 * den), 0.12, 3.0), min(Turbulence, 1.0));
+                    float bol = pow(Tobs, 4.0); /* bolometric: g^4 T^4 */
+                    acc += trans * al * Gain * fil * pow(bol, IntensityExponent)
+                           * planck_colour(PeakKelvin * pow(Tobs, TempExponent));
+                    trans *= 1.0 - al;
+                }
+            }
+            if (ncross >= MaxCrossings || trans < 0.004) {
+                if (Diagnostic == 0) { status = 3; if (trans < 0.004) break; }
+            }
+        }
+    }
+
+    vector out = cos(phi) * er + sin(phi) * e2;
+    if (Diagnostic == 0) {
+        if (status == 1) acc += trans * sky(out, Stars, Nebula);
+        Color = acc;
+    }
+    else if (Diagnostic == 1) Color = color(d[0] + 2, d[1] + 2, d[2] + 2);
+    else if (Diagnostic == 2) Color = color(phi, status, nstep);
+    else if (Diagnostic == 3) Color = color(dr[0], dr[1], dg);
+}

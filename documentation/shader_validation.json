@@ -1,0 +1,53 @@
+{
+ "rows": [
+  {
+   "name": "critical impact parameter from captured/escaped pixels",
+   "value": "5.19643",
+   "expected": "5.19615",
+   "error": "2.75e-04",
+   "tol": "2e-02",
+   "ok": true
+  },
+  {
+   "name": "pixels misclassified captured/escaped",
+   "value": "0",
+   "expected": "0",
+   "error": "0.00e+00",
+   "tol": "0e+00",
+   "ok": true
+  },
+  {
+   "name": "exit angle, 99.9th percentile error over 208636 rays [rad]",
+   "value": "6.7983e-05",
+   "expected": "0",
+   "error": "6.80e-05",
+   "tol": "1e-03",
+   "ok": true
+  },
+  {
+   "name": "disk hit radius, 99.9th percentile relative error over 122084 rays",
+   "value": "5.56869e-06",
+   "expected": "0",
+   "error": "5.57e-06",
+   "tol": "1e-03",
+   "ok": true
+  },
+  {
+   "name": "frequency shift g, 99.9th percentile relative error",
+   "value": "2.72679e-06",
+   "expected": "0",
+   "error": "2.73e-06",
+   "tol": "1e-03",
+   "ok": true
+  },
+  {
+   "name": "fraction of pixels whose ray meets the disk at its 2nd crossing (> 0)",
+   "value": "0.125126",
+   "expected": "0.125126",
+   "error": "0.00e+00",
+   "tol": "0e+00",
+   "ok": true
+  }
+ ],
+ "info": "Blender 5.2.6 LTS, OPTIX, 640x360, frame 240, camera at r = 77.15m; observed g on the disk 0.479 to 1.426; max RK4 steps 116; largest single errors: exit angle 3.9e-04 rad, hit radius 9.1e-06, g 6.1e-06."
+}

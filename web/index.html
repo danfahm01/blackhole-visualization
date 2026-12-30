@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Black hole interaktif</title>
+<meta name="description" content="Simulasi black hole Schwarzschild interaktif dalam bahasa Indonesia. Seret untuk memutar kamera, gulir untuk zoom, dan atur disk akresi, waktu, serta efek Doppler. Tampilan gelap dengan disk oranye, photon ring, dan gravitational lensing yang dihitung langsung di GPU. Interactive black hole simulator, gravitational lensing, WebGL.">
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: dark; --ink: #ece7df; --dim: #a39b90; --line: #ffffff1f; --hot: #f0a04b; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #000; color: var(--ink); overflow: hidden;
+  font: 14px/1.45 "Segoe UI", system-ui, sans-serif; }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; outline: none; }
+canvas.drag { cursor: grabbing; }
+canvas:focus-visible { box-shadow: inset 0 0 0 2px var(--hot); }
+#panel { position: fixed; top: 16px; right: 16px; width: 288px; max-height: calc(100% - 32px); overflow: auto;
+  background: #0d0b0aeb; border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+#panel[hidden] { display: none; }
+h1 { font-size: 15px; font-weight: 600; margin: 0; }
+h2 { font-size: 13px; font-weight: 600; margin: 18px 0 8px; }
+.head { display: flex; justify-content: space-between; align-items: center; }
+label.s { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; margin: 9px 0; }
+label.s output { color: var(--dim); font-variant-numeric: tabular-nums; }
+label.s input { grid-column: 1 / -1; width: 100%; margin: 3px 0 0; accent-color: var(--hot); }
+label.c { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+label.c input { accent-color: var(--hot); }
+button, select { font: inherit; color: var(--ink); background: #1d1916; border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 10px; cursor: pointer; }
+button:hover, select:hover { background: #2a2420; }
+:is(button, select, input):focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; }
+.row button { flex: 1; white-space: nowrap; }
+select { width: 100%; }
+#open { position: fixed; top: 16px; right: 16px; }
+#hud { position: fixed; left: 16px; bottom: 16px; pointer-events: none; font-variant-numeric: tabular-nums;
+  text-shadow: 0 0 4px #000, 0 0 4px #000; max-width: min(520px, calc(100% - 32px)); }
+#hud p { margin: 2px 0; } #hud .d { color: var(--dim); }
+#err { position: fixed; inset: 0; display: grid; place-items: center; padding: 32px; text-align: center; background: #000; white-space: pre-wrap; }
+#err[hidden] { display: none; }
+#test { color: var(--dim); margin: 8px 0 0; white-space: pre-line; }
+@media (max-width: 640px) { #panel { left: 16px; width: auto; max-height: 55%; } }
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0" aria-label="Simulasi black hole. Seret untuk memutar, gulir untuk mendekat, tombol panah untuk memutar."></canvas>
+<div id="hud"><p id="probe"></p><p id="cam"></p>
+<p class="d">Seret: putar. Gulir: zoom. Shift atau klik kanan + seret: geser. Spasi: jeda.</p></div>
+<button id="open" hidden>Panel</button>
+<aside id="panel" aria-label="Kontrol">
+  <div class="head"><h1>Black hole Schwarzschild</h1><button id="close">Tutup</button></div>
+  <h2>Kamera</h2>
+  <div class="row" id="views"></div>
+  <div id="g-cam"></div>
+  <label class="c"><input type="checkbox" id="spin"> Putar otomatis</label>
+  <h2>Waktu</h2>
+  <div class="row"><button id="play">Jeda</button><button id="reset">Atur ulang semua</button></div>
+  <div id="g-time"></div>
+  <h2>Disk akresi</h2>
+  <div id="g-disk"></div>
+  <h2>Efek relativistik</h2>
+  <label class="c"><input type="checkbox" id="doppler" checked> Doppler beaming</label>
+  <label class="c"><input type="checkbox" id="redshift" checked> Gravitational redshift</label>
+  <label class="c"><input type="checkbox" id="higher" checked> Citra kedua dan photon ring</label>
+  <label for="view" style="display:block;margin:10px 0 4px">Tampilan</label>
+  <select id="view"><option value="0">Realistis</option><option value="1">Peta pergeseran frekuensi g</option><option value="2">Urutan citra disk</option></select>
+  <p id="legend" style="color:var(--dim);margin:6px 0 0"></p>
+  <h2>Langit dan kualitas</h2>
+  <div id="g-sky"></div>
+  <label for="quality" style="display:block;margin:10px 0 4px">Resolusi</label>
+  <select id="quality"><option value="0">Otomatis</option><option value="1">Penuh</option><option value="0.7">70%</option><option value="0.5">50%</option></select>
+  <h2>Uji solver</h2>
+  <button id="run-test">Bandingkan GPU dengan solver acuan</button>
+  <p id="test"></p>
+</aside>
+<div id="err" hidden></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

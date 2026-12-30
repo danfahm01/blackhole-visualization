@@ -1,0 +1,60 @@
+{
+  "black_hole": {
+    "mass_solar": 100000000.0,
+    "spin": 0.0,
+    "blender_units_per_m": 1.0
+  },
+  "disk": {
+    "r_inner": 6.0,
+    "r_outer": 40.0,
+    "peak_temperature_physical_K": 100000.0,
+    "display_peak_temperature_K": 5400.0,
+    "display_temperature_exponent": 1.75,
+    "display_intensity_exponent": 0.8,
+    "emission_gain": 1.45,
+    "optical_depth": 0.9,
+    "scale_height": 0.1,
+    "turbulence_strength": 1.0,
+    "hotspot_strength": 0.6,
+    "seed": 7
+  },
+  "time": {
+    "time_scale_m_per_second": 11.0,
+    "eddy_lifetime_m": 150.0,
+    "pre_shear_m": 55.0
+  },
+  "effects": {
+    "doppler": 1.0,
+    "gravitational_redshift": 1.0,
+    "star_intensity": 1.0,
+    "nebula_intensity": 1.0
+  },
+  "solver": {
+    "max_dphi": 0.1,
+    "max_du": 0.02,
+    "max_steps": 400,
+    "max_disk_crossings": 4
+  },
+  "animation": {
+    "fps": 30,
+    "duration_seconds": 10.0,
+    "camera_keys": [
+      {"time": 0.0, "distance": 135.0, "elevation_deg": 13.0, "azimuth_deg": -34.0, "roll_deg": 0.0, "lens_mm": 70.0},
+      {"time": 2.0, "distance": 128.0, "elevation_deg": 12.2, "azimuth_deg": -29.0, "roll_deg": 0.0, "lens_mm": 70.0},
+      {"time": 5.0, "distance": 102.0, "elevation_deg": 8.5, "azimuth_deg": -13.0, "roll_deg": 2.0, "lens_mm": 70.0},
+      {"time": 8.0, "distance": 77.0, "elevation_deg": 4.2, "azimuth_deg": 2.0, "roll_deg": 4.0, "lens_mm": 70.0},
+      {"time": 10.0, "distance": 74.0, "elevation_deg": 3.8, "azimuth_deg": 4.0, "roll_deg": 4.5, "lens_mm": 70.0}
+    ]
+  },
+  "render": {
+    "width": 1920,
+    "height": 1080,
+    "final_samples": 96,
+    "preview_samples": 24,
+    "exposure": 0.0,
+    "look": "AgX - Medium High Contrast",
+    "glare_strength": 0.1,
+    "glare_threshold": 1.0,
+    "glare_size": 0.45
+  }
+}
